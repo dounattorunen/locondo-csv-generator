@@ -299,6 +299,9 @@ class GeneratorResult:
     size_invalid: list = field(default_factory=list)       # ロコンドサイズに変換できなかった「品番:サイズ」
     jan_missing: list = field(default_factory=list)        # JANコードが空のため除外したSKU（商品管理番号）
     reservation_excluded: list = field(default_factory=list)  # 予約商品のため除外した品番
+    already_listed: list = field(default_factory=list)     # 色の追加モード: ロコンドに登録済みのため除外した「品番 カラー」
+    added_colors: list = field(default_factory=list)       # 色の追加モード: 既存品番に追加する「品番 カラー」
+    new_hinban: list = field(default_factory=list)         # 色の追加モード: ロコンドにまだない品番
 
 
 # --- 共通ユーティリティ ---
@@ -459,6 +462,14 @@ def load_locondo_reference(files):
         if bcode in _CODE_TO_PREFIX:
             ref.setdefault(locondo_hinban(hinban), bcode)
     return ref
+
+
+def load_locondo_listed_colors(files):
+    """ロコンド出品中データから、登録済みの (品番, カラーコード) の集合を作る
+    品番は大文字・枝番除去、カラーコードは大文字・'-'→'/' に揃えて比較する"""
+    df = _load_checked(files, 'ref', '4. ロコンド出品中データ')
+    df = df.dropna(subset=['品番', 'カラーコード'])
+    return {(locondo_hinban(h), locondo_color_code(c)) for h, c in zip(df['品番'], df['カラーコード'])}
 
 
 # --- 製品種別・カテゴリ ---
@@ -832,9 +843,14 @@ def _uniq(series):
 def generate_locondo_csv(fs_var_file, ne_file, fs_goods_file, season_override: Optional[str] = None,
                          locondo_ref_file=None, infer_category: bool = False,
                          extra_exceptions: Optional[dict] = None,
-                         exclude_reservation: bool = True) -> GeneratorResult:
+                         exclude_reservation: bool = True,
+                         only_new_colors: bool = False) -> GeneratorResult:
     """locondo_ref_file: ロコンド出品中データ（commodity_*.csv）。品番→ブランドの確定に使用
-    infer_category: True で商品名からカテゴリーを推定。False（既定）は空欄＝ロコンド側で設定"""
+    infer_category: True で商品名からカテゴリーを推定。False（既定）は空欄＝ロコンド側で設定
+    only_new_colors: True で「色の追加モード」。出品中データに登録済みの 品番×カラー を出力から外す"""
+    if only_new_colors and not locondo_ref_file:
+        raise InputError('色の追加では「4. ロコンド出品中データ（commodity_*.csv）」が必要です。'
+                         'ロコンドに登録済みの色を見分けるために使います。')
     reference = load_locondo_reference(locondo_ref_file)
     season = (season_override or '').strip().upper()
     if season and not re.fullmatch(r'(SS|AW)\d{4}', season):
@@ -955,6 +971,23 @@ def generate_locondo_csv(fs_var_file, ne_file, fs_goods_file, season_override: O
 
     raw_size = merged['バリエーション別選択肢（横軸）'].apply(_s)
 
+    # 色の追加モード: ロコンドに登録済みの 品番×カラー を除外
+    already_listed, added_colors, new_hinban = [], [], []
+    if only_new_colors:
+        listed = load_locondo_listed_colors(locondo_ref_file)
+        listed_hinban = {h for h, _ in listed}
+        is_listed = pd.Series([(h, c) in listed for h, c in zip(out['品番'], out['カラーコード'])], index=out.index)
+        already_listed = _uniq(out.loc[is_listed, '品番'] + ' ' + out.loc[is_listed, 'カラーコード'])
+        keep = (~is_listed).values
+        out = out[keep]
+        brand_conflict, type_uncertain = brand_conflict[keep], type_uncertain[keep]
+        size_ok, raw_size = size_ok[keep], raw_size[keep]
+        out, brand_conflict, type_uncertain, size_ok, raw_size = (
+            x.reset_index(drop=True) for x in (out, brand_conflict, type_uncertain, size_ok, raw_size))
+        existing = out['品番'].isin(listed_hinban)
+        added_colors = _uniq(out.loc[existing, '品番'] + ' ' + out.loc[existing, 'カラーコード'])
+        new_hinban = _uniq(out.loc[~existing, '品番'])
+
     return GeneratorResult(
         df=out[MDS_COLUMNS].reset_index(drop=True),
         success_count=len(out),
@@ -966,4 +999,7 @@ def generate_locondo_csv(fs_var_file, ne_file, fs_goods_file, season_override: O
         size_invalid=_uniq(out.loc[~size_ok, '品番'] + ':' + raw_size[~size_ok]),
         jan_missing=list(dict.fromkeys(jan_excluded)),
         reservation_excluded=reservation_excluded,
+        already_listed=already_listed,
+        added_colors=added_colors,
+        new_hinban=new_hinban,
     )

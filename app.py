@@ -44,6 +44,15 @@ def season_options(today: date):
     return opts, opts.index(current) if current in opts else 1
 
 
+# ───────── 登録の種類 ─────────
+mode = st.radio(
+    "登録の種類",
+    ["新規登録", "色の追加（出品済みの品番に色を足す）"],
+    horizontal=True,
+    help="色の追加では、ロコンドに登録済みの「品番×カラー」を出力から外し、新しい色だけを出力します。",
+)
+add_mode = mode.startswith("色の追加")
+
 # ───────── STEP 1 ─────────
 st.header("STEP 1｜ファイルをアップロード")
 col1, col2, col3 = st.columns(3)
@@ -66,14 +75,22 @@ with col3:
     )
     st.caption("例: `SyohinList.zip`（解凍不要）")
 
-with st.expander("4. ロコンド出品中データ（任意）"):
-    st.write("ロコンドに出品済みの品番は、ロコンドに登録されているブランドに合わせて出力します。"
-             "入れなくても NE の商品タグからブランドを判定できるので、通常は不要です。")
+REF_HELP = "ロコンドの管理画面からダウンロードした商品一覧。例: commodity_20261020_122117.csv"
+if add_mode:
     ref_files = st.file_uploader(
-        "ロコンド出品中データ", type="csv", key="ref", accept_multiple_files=True,
-        help="ロコンドの管理画面からダウンロードした商品一覧。例: commodity_20261020_122117.csv",
-        label_visibility="collapsed",
+        "4. ロコンド出品中データ（色の追加では必須）", type="csv", key="ref", accept_multiple_files=True,
+        help=REF_HELP,
     )
+    st.caption("例: `commodity_〜.csv`　ロコンドに登録済みの色を見分けるために使います。"
+               "できるだけ当日にダウンロードした最新のものを入れてください。")
+else:
+    with st.expander("4. ロコンド出品中データ（任意）"):
+        st.write("ロコンドに出品済みの品番は、ロコンドに登録されているブランドに合わせて出力します。"
+                 "入れなくても NE の商品タグからブランドを判定できるので、通常は不要です。")
+        ref_files = st.file_uploader(
+            "ロコンド出品中データ", type="csv", key="ref", accept_multiple_files=True,
+            help=REF_HELP, label_visibility="collapsed",
+        )
 
 # ───────── STEP 2 ─────────
 st.header("STEP 2｜オプション")
@@ -114,6 +131,8 @@ st.header("STEP 3｜CSVを生成")
 missing = [label for label, f in [("1. FS バリエーションCSV", fs_var_files),
                                   ("2. FS 商品情報CSV", fs_goods_files),
                                   ("3. NE 商品マスター", ne_file)] if not f]
+if add_mode and not ref_files:
+    missing.append("4. ロコンド出品中データ")
 if missing:
     st.info("次のファイルを入れると「CSV生成」を押せます: " + "、".join(missing))
 
@@ -129,7 +148,9 @@ if st.button("CSV生成", type="primary", disabled=bool(missing)):
                 infer_category=infer_category,
                 extra_exceptions=current_exceptions,
                 exclude_reservation=exclude_reservation,
+                only_new_colors=add_mode,
             )
+            st.session_state["add_mode"] = add_mode
             st.session_state["generated_at"] = datetime.now()
             st.session_state.pop("error", None)
         except InputError as e:
@@ -146,7 +167,19 @@ result: GeneratorResult = st.session_state.get("result")
 if result is not None:
     df = result.df
     n_hinban = df["品番"].nunique()
-    st.success(f"✅ {n_hinban}品番・{result.success_count}SKU を生成しました")
+    was_add_mode = st.session_state.get("add_mode", False)
+    if was_add_mode:
+        if result.success_count == 0:
+            st.warning("追加する色はありませんでした（FSの色はすべてロコンドに登録済みです）。")
+        else:
+            st.success(f"✅ 色の追加: 既存品番への追加 {len(result.added_colors)}色・新しい品番 {len(result.new_hinban)}品番"
+                       f"（{result.success_count}SKU）を生成しました")
+        if result.already_listed:
+            with st.expander(f"ロコンドに登録済みのため出力から外した色（{len(result.already_listed)}件）"):
+                st.dataframe(pd.DataFrame({"品番 カラー": result.already_listed}),
+                             use_container_width=True, hide_index=True)
+    else:
+        st.success(f"✅ {n_hinban}品番・{result.success_count}SKU を生成しました")
 
     # 要確認リスト（表）
     issues = []
@@ -182,12 +215,22 @@ if result is not None:
           .reset_index()
           .rename(columns={"定価税込": "定価（税込）"})
     )
+    if was_add_mode:
+        summary.insert(1, "区分", summary["品番"].map(
+            lambda h: "新しい品番" if h in set(result.new_hinban) else "色の追加"))
+        added = {}
+        for item in result.added_colors:
+            h, c = item.split(" ", 1)
+            added.setdefault(h, []).append(c)
+        summary.insert(2, "追加する色", summary["品番"].map(lambda h: "、".join(added.get(h, [])) or "（全色）"))
     st.dataframe(summary, use_container_width=True, hide_index=True)
 
     with st.expander("出力CSVのプレビュー（全列・先頭20行）"):
         st.dataframe(df.head(20).astype(str), use_container_width=True)
 
     stamp = st.session_state["generated_at"].strftime("%Y%m%d_%H%M")
+    if was_add_mode:
+        stamp = f"色追加_{stamp}"
     st.download_button(
         label=f"📥 locondo_mds_{stamp}.csv をダウンロード",
         data=df.fillna("").to_csv(index=False).encode("utf-8-sig"),
